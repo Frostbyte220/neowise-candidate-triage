@@ -5,31 +5,194 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Входящие заявки</title>
   <style>
-    body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
-    textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
-    button { padding: .4rem .8rem; font: inherit; }
-    pre { white-space: pre-wrap; }
+    :root {
+      color-scheme: light;
+      --border: #d0d7de;
+      --bg-muted: #f6f8fa;
+      --warn-bg: #fff8c5;
+      --warn-border: #d4a72c;
+      --err-bg: #ffebe9;
+      --err-border: #cf222e;
+      --ok-bg: #dafbe1;
+      --ok-border: #1a7f37;
+      --text-muted: #57606a;
+    }
+    body { max-width: 44rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; color: #1f2328; }
+    textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .6rem; font: inherit; border: 1px solid var(--border); border-radius: 6px; }
+    button { padding: .45rem .9rem; font: inherit; border: 1px solid var(--border); border-radius: 6px; background: #f6f8fa; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .hint { margin: .25rem 0 .75rem; font-size: .9rem; color: var(--text-muted); }
+    .alert { margin-top: 1rem; padding: .75rem 1rem; border-radius: 6px; border: 1px solid var(--border); background: var(--bg-muted); }
+    .alert--error { background: var(--err-bg); border-color: var(--err-border); }
+    .alert--warn { background: var(--warn-bg); border-color: var(--warn-border); }
+    .alert--ok { background: var(--ok-bg); border-color: var(--ok-border); }
+    .badge { display: inline-block; padding: .15rem .5rem; font-size: .85rem; font-weight: 600; border-radius: 999px; background: #fff; border: 1px solid var(--border); }
+    .hidden { display: none; }
+    label { font-weight: 600; display: block; }
   </style>
 </head>
 <body>
   <h1>Входящие заявки</h1>
-  <form>
+  <form id="triage-form" novalidate>
     <label for="message">Текст заявки</label>
-    <textarea id="message" rows="4"></textarea>
-    <button type="submit">Разобрать заявку</button>
+    <textarea id="message" rows="4" placeholder="Например: Подскажите стоимость доставки в Казань"></textarea>
+    <div id="validation-error" class="alert alert--error hidden" role="alert"></div>
+    <button id="submit-btn" type="submit" disabled>Разобрать заявку</button>
+    <span id="loading-status" class="hint hidden" aria-live="polite">Разбираем заявку…</span>
   </form>
-  <pre id="result" aria-live="polite"></pre>
+
+  <section id="ready-panel" class="alert alert--ok hidden" aria-live="polite">
+    <div>Тема: <span id="topic-badge" class="badge"></span></div>
+    <label for="ai-draft" style="margin-top: .75rem;">Черновик ответа</label>
+    <textarea id="ai-draft" rows="4"></textarea>
+  </section>
+
+  <section id="manual-panel" class="alert alert--warn hidden" aria-live="polite">
+    <strong>Требуется ручной разбор</strong>
+    <p id="manual-reason" style="margin: .4rem 0 .75rem;"></p>
+    <label for="manual-draft">Ответ менеджера (вручную)</label>
+    <textarea id="manual-draft" rows="4" placeholder="Введите ответ клиенту вручную…"></textarea>
+  </section>
+
   <script type="module">
-    const form = document.querySelector("form");
-    const result = document.querySelector("#result");
+    const TOPIC_LABELS = {
+      delivery: "Доставка (delivery)",
+      pricing: "Стоимость (pricing)",
+      other: "Другое (other)",
+    };
+
+    const REASON_LABELS = {
+      timeout: "Превышено время ожидания AI (таймаут 300 мс).",
+      ai_error: "Сервис AI вернул ошибку или недоступен.",
+      invalid_json: "AI вернул некорректный формат данных.",
+      invalid_topic: "AI не смог определить допустимую тему заявки.",
+      empty_draft: "AI вернул пустой черновик ответа.",
+    };
+
+    const form = document.querySelector("#triage-form");
+    const messageInput = document.querySelector("#message");
+    const submitBtn = document.querySelector("#submit-btn");
+    const loadingStatus = document.querySelector("#loading-status");
+    const validationError = document.querySelector("#validation-error");
+
+    const readyPanel = document.querySelector("#ready-panel");
+    const topicBadge = document.querySelector("#topic-badge");
+    const aiDraft = document.querySelector("#ai-draft");
+
+    const manualPanel = document.querySelector("#manual-panel");
+    const manualReason = document.querySelector("#manual-reason");
+    const manualDraft = document.querySelector("#manual-draft");
+
+    let activeController = null;
+    let latestRequestId = 0;
+
+    function showValidationError(message) {
+      validationError.textContent = message;
+      validationError.classList.remove("hidden");
+    }
+
+    function hideValidationError() {
+      validationError.textContent = "";
+      validationError.classList.add("hidden");
+    }
+
+    function clearDraftAndPanels() {
+      topicBadge.textContent = "";
+      aiDraft.value = "";
+      readyPanel.classList.add("hidden");
+
+      manualReason.textContent = "";
+      manualPanel.classList.add("hidden");
+    }
+
+    function showManualReview(reasonText) {
+      topicBadge.textContent = "";
+      aiDraft.value = "";
+      readyPanel.classList.add("hidden");
+
+      manualReason.textContent = reasonText;
+      manualPanel.classList.remove("hidden");
+    }
+
+    function updateSubmitState() {
+      const raw = messageInput.value;
+      const trimmed = raw.trim();
+      submitBtn.disabled = trimmed.length === 0;
+
+      if (raw.length > 0 && trimmed.length === 0) {
+        showValidationError("Текст заявки не может состоять только из пробелов.");
+      } else {
+        hideValidationError();
+      }
+    }
+
+    messageInput.addEventListener("input", updateSubmitState);
+    updateSubmitState();
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const reply = await fetch("/api/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: document.querySelector("#message").value }),
-      });
-      result.textContent = JSON.stringify(await reply.json(), null, 2);
+      const text = messageInput.value;
+
+      if (text.trim().length === 0) {
+        showValidationError("Введите текст заявки перед отправкой.");
+        updateSubmitState();
+        return;
+      }
+
+      hideValidationError();
+      clearDraftAndPanels();
+      manualDraft.value = "";
+
+      const requestId = ++latestRequestId;
+      if (activeController) {
+        activeController.abort();
+      }
+      activeController = new AbortController();
+      loadingStatus.classList.remove("hidden");
+
+      try {
+        const reply = await fetch("/api/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+          signal: activeController.signal,
+        });
+
+        if (requestId !== latestRequestId) return;
+
+        const data = await reply.json();
+        if (requestId !== latestRequestId) return;
+
+        if (!reply.ok || data.status === "invalid_input") {
+          showValidationError(data.error || "Некорректный ввод заявки.");
+          return;
+        }
+
+        if (data.status === "ready") {
+          manualPanel.classList.add("hidden");
+          topicBadge.textContent = TOPIC_LABELS[data.topic] ?? data.topic;
+          aiDraft.value = data.draft;
+          readyPanel.classList.remove("hidden");
+          return;
+        }
+
+        if (data.status === "manual_review") {
+          const reasonText = REASON_LABELS[data.reason] ?? "Ответ AI не прошёл проверку. Заполните ответ вручную.";
+          showManualReview(reasonText);
+          return;
+        }
+
+        showManualReview("Неожиданный ответ сервера. Заполните ответ вручную.");
+      } catch (error) {
+        if (error?.name === "AbortError" || requestId !== latestRequestId) {
+          return;
+        }
+        showManualReview("Не удалось связаться с сервером. Заполните ответ вручную.");
+      } finally {
+        if (requestId === latestRequestId) {
+          loadingStatus.classList.add("hidden");
+        }
+      }
     });
   </script>
 </body>
